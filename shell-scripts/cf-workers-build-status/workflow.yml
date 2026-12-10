@@ -1,0 +1,91 @@
+# Workers Build status for the commit that was pushed to main.
+#
+# GitHub runs this file from .github/workflows/cf-workers-build-status.yml.
+# shell-scripts/cf-workers-build-status/workflow.yml is the same file so the
+# example directory stays self-contained. test.sh checks that the copies match.
+#
+# The script-tests job does not call Cloudflare. The live job calls the
+# Workers Builds API only after WAIT_FOR_WORKERS_BUILD=true (push to main)
+# or when someone runs the workflow manually.
+
+name: Workers Build status
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  script-tests:
+    name: Script tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        # v7.0.1 fetches repositories that use SHA-256 git objects.
+        uses: actions/checkout@v7.0.1
+
+      - name: Check jq
+        run: jq --version
+
+      - name: Run fixture tests
+        working-directory: shell-scripts/cf-workers-build-status
+        run: ./test.sh
+
+  wait-for-workers-build:
+    name: Wait for Workers Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.WAIT_FOR_WORKERS_BUILD == 'true')
+    env:
+      CF_SEND_TELEMETRY: "false"
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      WORKER_SCRIPT_TAG: ${{ secrets.WORKER_SCRIPT_TAG }}
+      WORKER_NAME: ${{ vars.WORKER_NAME }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Require Cloudflare settings
+        run: |
+          missing=0
+          if [[ -z "${CLOUDFLARE_API_TOKEN}" ]]; then
+            echo "Set repository secret CLOUDFLARE_API_TOKEN (Workers CI Read, or Workers Metadata Read-Only when resolving a worker name)."
+            missing=1
+          fi
+          if [[ -z "${CLOUDFLARE_ACCOUNT_ID}" ]]; then
+            echo "Set repository secret CLOUDFLARE_ACCOUNT_ID."
+            missing=1
+          fi
+          if [[ -z "${WORKER_SCRIPT_TAG}" && -z "${WORKER_NAME}" ]]; then
+            echo "Set secret WORKER_SCRIPT_TAG or repository variable WORKER_NAME."
+            missing=1
+          fi
+          if [[ "${missing}" -ne 0 ]]; then
+            exit 1
+          fi
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7.2.0
+        with:
+          node-version: "22.24.0"
+
+      - name: Install pinned cf
+        working-directory: shell-scripts/cf-workers-build-status
+        run: |
+          corepack enable
+          corepack prepare pnpm@10.34.9 --activate
+          pnpm install --frozen-lockfile
+          ./node_modules/.bin/cf --version
+
+      - name: Wait for this commit
+        working-directory: shell-scripts/cf-workers-build-status
+        run: |
+          export PATH="$PWD/node_modules/.bin:$PATH"
+          ./wait-for-build.sh --commit "${{ github.sha }}" --branch main
