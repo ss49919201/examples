@@ -1,0 +1,8 @@
+{
+  "name": "cf-workers-build-status",
+  "private": true,
+  "packageManager": "pnpm@10.34.9",
+  "dependencies": {
+    "cf": "1.0.0"
+  }
+}

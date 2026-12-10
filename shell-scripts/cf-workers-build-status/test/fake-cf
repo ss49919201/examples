@@ -1,0 +1,217 @@
+#!/usr/bin/env bash
+# Test double for `cf`. Prints the unwrapped JSON shapes cf 1.0.0 writes to
+# stdout. Reads CF_FAKE_SCENARIO, CF_FAKE_LOG, and CF_FAKE_STATE.
+set -euo pipefail
+
+: "${CF_FAKE_LOG:?}"
+: "${CF_FAKE_SCENARIO:?}"
+: "${CF_FAKE_STATE:?}"
+
+printf '%s\n' "$*" >>"$CF_FAKE_LOG"
+
+if [[ "${1:-}" == "--version" ]]; then
+  echo "1.0.0-fake"
+  exit 0
+fi
+
+HASH_A="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+HASH_B="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+UUID_NEW="22222222-2222-4222-8222-222222222222"
+UUID_OLD="11111111-1111-4111-8111-111111111111"
+UUID_PAGE="44444444-4444-4444-8444-444444444444"
+TAG="0123456789abcdef0123456789abcdef"
+
+emit() {
+  local uuid=$1 status=$2 outcome=$3 created=$4 branch=$5 hash=$6
+  jq -nc \
+    --arg uuid "$uuid" \
+    --arg status "$status" \
+    --arg outcome "$outcome" \
+    --arg created "$created" \
+    --arg branch "$branch" \
+    --arg hash "$hash" \
+    '{
+      build_uuid: $uuid,
+      status: $status,
+      build_outcome: (if $outcome == "" then null else $outcome end),
+      created_on: $created,
+      build_trigger_metadata: {
+        branch: $branch,
+        commit_hash: $hash,
+        build_trigger_source: "push"
+      }
+    }'
+}
+
+as_array() {
+  jq -sc .
+}
+
+wrap_envelope() {
+  jq -nc --argjson result "$1" '{success: true, errors: [], messages: [], result: $result}'
+}
+
+reject_list_filters() {
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --branch | --commit-hash | --external-script-id | --quiet)
+        echo "unexpected flag ${arg}" >&2
+        exit 3
+        ;;
+    esac
+  done
+}
+
+page_number() {
+  local prev="" arg
+  for arg in "$@"; do
+    if [[ "$prev" == "--page" ]]; then
+      printf '%s\n' "$arg"
+      return
+    fi
+    prev=$arg
+  done
+  printf '1\n'
+}
+
+next_count() {
+  local file=$1
+  local n=0
+  if [[ -f "$file" ]]; then
+    n=$(cat "$file")
+  fi
+  n=$((n + 1))
+  printf '%s\n' "$n" >"$file"
+  printf '%s\n' "$n"
+}
+
+if [[ "${1:-}" == "builds" && "${2:-}" == "list" ]]; then
+  reject_list_filters "$@"
+  page=$(page_number "$@")
+  echo "result_info: {\"page\":${page}}" >&2
+  case "$CF_FAKE_SCENARIO" in
+    success | prefix | envelope)
+      body=$(emit "$UUID_NEW" stopped success "2026-12-10T16:00:00Z" main "$HASH_A" | as_array)
+      ;;
+    fail)
+      body=$(emit "$UUID_NEW" stopped fail "2026-12-10T16:00:00Z" main "$HASH_A" | as_array)
+      ;;
+    skipped)
+      body=$(emit "$UUID_NEW" stopped skipped "2026-12-10T16:00:00Z" main "$HASH_A" | as_array)
+      ;;
+    newest-running)
+      body=$(
+        {
+          emit "$UUID_OLD" stopped success "2026-12-10T15:00:00Z" main "$HASH_A"
+          emit "$UUID_NEW" running "" "2026-12-10T16:00:00Z" main "$HASH_A"
+        } | as_array
+      )
+      ;;
+    empty | cf-error | short-prefix)
+      body='[]'
+      ;;
+    feature-only)
+      body=$(emit "$UUID_NEW" stopped success "2026-12-10T16:00:00Z" feature "$HASH_A" | as_array)
+      ;;
+    page2)
+      if [[ "$page" == "1" ]]; then
+        body=$(
+          {
+            emit "$UUID_OLD" stopped success "2026-12-10T14:00:00Z" main "$HASH_B"
+            emit "55555555-5555-4555-8555-555555555555" stopped fail "2026-12-10T15:00:00Z" main "$HASH_B"
+          } | as_array
+        )
+      else
+        body=$(emit "$UUID_PAGE" stopped success "2026-12-10T16:00:00Z" main "$HASH_A" | as_array)
+      fi
+      ;;
+    name-lookup | name-default)
+      body=$(emit "$UUID_NEW" stopped success "2026-12-10T16:00:00Z" main "$HASH_A" | as_array)
+      ;;
+    *)
+      echo "unknown scenario ${CF_FAKE_SCENARIO}" >&2
+      exit 3
+      ;;
+  esac
+  if [[ "$CF_FAKE_SCENARIO" == "cf-error" ]]; then
+    echo "Authentication error: no token" >&2
+    exit 1
+  fi
+  if [[ "$CF_FAKE_SCENARIO" == "envelope" ]]; then
+    wrap_envelope "$body"
+  else
+    printf '%s\n' "$body"
+  fi
+  exit 0
+fi
+
+if [[ "${1:-}" == "builds" && "${2:-}" == "get" ]]; then
+  uuid=${3:?}
+  case "$CF_FAKE_SCENARIO" in
+    newest-running)
+      n=$(next_count "$CF_FAKE_STATE/gets")
+      if [[ "$n" -eq 1 ]]; then
+        body=$(emit "$uuid" running "" "2026-12-10T16:00:00Z" main "$HASH_A")
+      else
+        body=$(emit "$uuid" stopped success "2026-12-10T16:00:00Z" main "$HASH_A")
+      fi
+      ;;
+    fail)
+      body=$(emit "$uuid" stopped fail "2026-12-10T16:00:00Z" main "$HASH_A")
+      ;;
+    skipped)
+      body=$(emit "$uuid" stopped skipped "2026-12-10T16:00:00Z" main "$HASH_A")
+      ;;
+    feature-only)
+      body=$(emit "$uuid" stopped success "2026-12-10T16:00:00Z" feature "$HASH_A")
+      ;;
+    page2)
+      body=$(emit "$uuid" stopped success "2026-12-10T16:00:00Z" main "$HASH_A")
+      ;;
+    *)
+      body=$(emit "$uuid" stopped success "2026-12-10T16:00:00Z" main "$HASH_A")
+      ;;
+  esac
+  if [[ "$CF_FAKE_SCENARIO" == "envelope" ]]; then
+    wrap_envelope "$body"
+  else
+    printf '%s\n' "$body"
+  fi
+  exit 0
+fi
+
+if [[ "${1:-}" == "workers" && "${2:-}" == "scripts" && "${3:-}" == "search" ]]; then
+  case "$CF_FAKE_SCENARIO" in
+    name-lookup)
+      jq -nc --arg id "$TAG" --arg name "example-worker" \
+        '[{id: $id, script_name: $name, service_name: $name, environment_is_default: true}]'
+      ;;
+    name-default)
+      jq -nc --arg id "$TAG" \
+        '[
+          {id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", script_name: "example-worker", service_name: "example-worker", environment_name: "staging", environment_is_default: false},
+          {id: $id, script_name: "example-worker", service_name: "example-worker", environment_name: "production", environment_is_default: true}
+        ]'
+      ;;
+    name-ambiguous)
+      jq -nc \
+        '[
+          {id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", script_name: "example-worker", service_name: "example-worker", environment_is_default: false},
+          {id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", script_name: "example-worker", service_name: "example-worker", environment_is_default: false}
+        ]'
+      ;;
+    name-missing)
+      jq -nc \
+        '[{id: "cccccccccccccccccccccccccccccccc", script_name: "example-worker-docs", service_name: "example-worker-docs"}]'
+      ;;
+    *)
+      echo "scripts search was not expected for ${CF_FAKE_SCENARIO}" >&2
+      exit 3
+      ;;
+  esac
+  exit 0
+fi
+
+echo "unexpected cf invocation: $*" >&2
+exit 3
